@@ -174,9 +174,8 @@ memory stays; a card that also draws the desktop can freeze or slow to a few tok
 has no picture reader). Switch pictures on in the app or on the Pictures step of `strata launch` (`--vision on|gpu|cpu`);
 in a source checkout run setup again with `--vision yes` (or `--vision gpu` / `--vision cpu`). Pictures are on by default
 wherever a model can read them, and `--vision off` (source setup: `--vision no`) turns them off; that is different from
-optional [image generation](IMAGES.md). The reader runs on the CPU under 24 GB of graphics memory and on the card from
-24 GB, on NVIDIA and AMD cards. Pictures that take several seconds (about 3 s at 300 image tokens on 8 cores, more with more
-tokens) are read by the encoder on the CPU; `--vision gpu` (NVIDIA and AMD, ~1.4 GB of VRAM) makes it 0.1-0.5 s. On AMD the
+optional [image generation](IMAGES.md). In this fork the reader runs on the GPU by default on NVIDIA and AMD cards regardless of whether the card has 24 GB of graphics memory, staying resident once loaded and falling back automatically to the CPU reader if VRAM is full ([RTX4080_OPTIMIZATIONS.md](RTX4080_OPTIMIZATIONS.md)). Pictures on the CPU take several seconds (about 3 s at 300 image tokens on 8 cores, more with more
+tokens); on the GPU (NVIDIA and AMD, ~0.6-1.4 GB of VRAM) it takes 0.1-0.5 s, and `--vision cpu` forces the CPU reader if you want every MB of VRAM for experts. On AMD the
 card's reader is `strata-vision-hip`; if it cannot start, the server prints "the GPU picture reader did not start (...);
 pictures are read on the CPU" and goes on with the CPU reader. On a Mac the reader runs on the GPU; `--vision cpu` takes
 about 50 s per picture there. On Intel Arc the CPU reader is the default. The model, backend and installed engine package

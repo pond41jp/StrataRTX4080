@@ -78,9 +78,35 @@ struct ImageRec {
     // Normalized float pixels in [-1, 1], shape [grid_h * grid_w, 40, 40, 3]
     std::vector<float> pixel_values;
     std::string file;
+    uint64_t content_hash = 0;        // 64-bit hash of the raw image bytes for KV prefix matching
 
     int num_lm_tokens() const noexcept { return grid_h * grid_w; }
 };
+
+inline uint64_t text_token_key(int32_t tok) noexcept {
+    return static_cast<uint64_t>(static_cast<uint32_t>(tok));
+}
+
+inline uint64_t hash_image_bytes(const uint8_t* data, size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(n);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+inline uint64_t image_token_key(uint64_t content_hash, int grid_h, int grid_w, int patch_idx) noexcept {
+    // Bit 63 is always 1 so image token keys can never collide with 32-bit text token IDs (bit 63 == 0).
+    uint64_t x = content_hash ^ (static_cast<uint64_t>(grid_h) << 32) ^
+                 (static_cast<uint64_t>(grid_w) << 16) ^ static_cast<uint64_t>(patch_idx);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x | (1ULL << 63);
+}
 
 inline std::string pct_decode(const std::string& s) {
     std::string o;
@@ -282,6 +308,7 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
     size_t nr = 0;
     while ((nr = std::fread(tmp, 1, sizeof(tmp), f)) > 0) buf.insert(buf.end(), tmp, tmp + nr);
     std::fclose(f);
+    rec.content_hash = hash_image_bytes(buf.data(), buf.size());
 
     int w = 0, h = 0, comp = 0;
     uint8_t* rgba = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &comp, 4);
@@ -395,7 +422,9 @@ inline bool expand_image_pads(
     const std::vector<ImageRec>& recs,
     std::vector<int32_t>& out_ids,
     std::vector<int32_t>& out_img_idx,
-    std::string& err) {
+    std::string& err,
+    std::vector<uint64_t>* out_keys = nullptr,
+    std::vector<int>* out_img_starts = nullptr) {
     size_t pads = 0;
     for (int32_t t : ids) pads += (t == image_token);
     if (pads != recs.size()) {
@@ -404,17 +433,22 @@ inline bool expand_image_pads(
     }
     out_ids.clear();
     out_img_idx.clear();
+    if (out_keys) out_keys->clear();
+    if (out_img_starts) out_img_starts->clear();
     size_t k = 0;
     int32_t row_cursor = 0;
     for (int32_t t : ids) {
         if (t != image_token) {
             out_ids.push_back(t);
             out_img_idx.push_back(-1);
+            if (out_keys) out_keys->push_back(text_token_key(t));
         } else {
+            if (out_img_starts) out_img_starts->push_back(static_cast<int>(out_ids.size()));
             const int n = recs[k].num_lm_tokens();
             for (int i = 0; i < n; ++i) {
                 out_ids.push_back(image_token);
                 out_img_idx.push_back(row_cursor++);
+                if (out_keys) out_keys->push_back(image_token_key(recs[k].content_hash, recs[k].grid_h, recs[k].grid_w, i));
             }
             ++k;
         }

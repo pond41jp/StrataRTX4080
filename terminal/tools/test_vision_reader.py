@@ -31,12 +31,12 @@ class InklingRule(unittest.TestCase):
     the engine keeps in engine/src/inkling2/ink_vision_policy.h."""
 
     def test_nvidia_and_amd_by_card_memory(self):
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (23, "cpu"), (24, "gpu"), (32, "gpu"), (48, "gpu")):
+        for gb in (8, 12, 16, 20, 23, 24, 32, 48):
             for make in ("nvidia", "amd", ""):
-                self.assertEqual(VR.inkling_reader(None, gb, make), want, (gb, make))
-                self.assertEqual(VR.inkling_reader("yes", gb, make), want, (gb, make))
-        self.assertEqual(VR.inkling_reader(None, 23.5), "gpu")                 # a "24 GB" card reports 23.5 to 24 GiB
-        self.assertEqual(VR.inkling_reader(None, 23.49), "cpu")
+                self.assertEqual(VR.inkling_reader(None, gb, make), "gpu", (gb, make))
+                self.assertEqual(VR.inkling_reader("yes", gb, make), "gpu", (gb, make))
+        self.assertEqual(VR.inkling_reader(None, 23.5), "gpu")
+        self.assertEqual(VR.inkling_reader(None, 16.0), "gpu")
 
     def test_the_card_is_unknown(self):
         """Nothing is written then (None): the engine's own rule decides at start."""
@@ -66,13 +66,13 @@ class InklingRule(unittest.TestCase):
             self.assertEqual(VR.inkling_reader("gpu", gb, "intel"), "gpu", gb)
         with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", True):
             self.assertEqual(VR.inkling_reader(None, 32, "intel"), "gpu")
-            self.assertEqual(VR.inkling_reader(None, 8, "intel"), "cpu")
+            self.assertEqual(VR.inkling_reader(None, 8, "intel"), "gpu")
 
     def test_machines_whose_gpu_shares_the_ram_use_the_pool_they_report(self):
-        """Strix Halo and DGX Spark: setup passes the shared pool as the card's memory, as it does for the Qwen path: far above 24 GB, so the GPU."""
+        """Strix Halo and DGX Spark: setup passes the shared pool as the card's memory, as it does for the Qwen path."""
         self.assertEqual(VR.inkling_reader(None, 96, "amd"), "gpu")
         self.assertEqual(VR.inkling_reader(None, 121, "nvidia"), "gpu")
-        self.assertEqual(VR.inkling_reader(None, 16, "amd"), "cpu")           # a small BIOS carve-out is read like any small card
+        self.assertEqual(VR.inkling_reader(None, 16, "amd"), "gpu")
 
     def test_the_screen_lines(self):
         def lines(asked, mode, gb, make="", mac=False, backend="cuda"):
@@ -86,13 +86,11 @@ class InklingRule(unittest.TestCase):
         (warn, text), = lines(None, "gpu", 32)
         self.assertFalse(warn)
         self.assertIn("on the GPU", text)
-        self.assertIn("2 minutes without one", text)                          # NVIDIA: the on-demand reader
+        self.assertIn("kept on the card once loaded", text)                    # NVIDIA: resident once loaded
         (warn, text), = lines(None, "gpu", 32, backend="hip")
-        self.assertNotIn("without one", text)
-        (warn, text), = lines("gpu", "gpu", 12)                               # asked for on a small card: kept, with a warning
-        self.assertTrue(warn)
-        self.assertIn("kept as you chose", text)
-        self.assertIn("--vision cpu", text)
+        self.assertNotIn("once loaded", text)
+        (warn, text), = lines("gpu", "gpu", 12)                               # no 24 GB gate warning
+        self.assertFalse(warn)
         (warn, text), = lines("gpu", "gpu", 32)
         self.assertFalse(warn)
         (warn, text), = lines("cpu", "cpu", 32)
@@ -131,18 +129,18 @@ class InklingRule(unittest.TestCase):
 
 class Choose(unittest.TestCase):
     def test_the_default_reader_by_card_memory_is_one_rule_for_every_make(self):
-        self.assertEqual(VR.default_mode(12), "cpu")
-        self.assertEqual(VR.default_mode(16), "cpu")
+        self.assertEqual(VR.default_mode(12), "gpu")
+        self.assertEqual(VR.default_mode(16), "gpu")
         self.assertEqual(VR.default_mode(23.5), "gpu")
         self.assertEqual(VR.default_mode(24), "gpu")
         self.assertEqual(VR.default_mode(32), "gpu")
         self.assertEqual(VR.default_mode(None), "gpu")                  # memory unknown: the GPU reader falls back by itself
-        for asked, vram, want in ((None, 16, "cpu"), ("yes", 12, "cpu"), ("on", 32, "gpu"), ("gpu", 12, "gpu"), ("cpu", 32, "cpu"),
+        for asked, vram, want in ((None, 16, "gpu"), ("yes", 12, "gpu"), ("on", 32, "gpu"), ("gpu", 12, "gpu"), ("cpu", 32, "cpu"),
                                   ("no", 32, "none"), ("off", 12, "none")):
             self.assertEqual(VR.wanted(asked, vram), want, (asked, vram))
 
     def test_an_intel_arc_keeps_the_cpu_reader_by_default_and_gpu_is_asked_for(self):
-        """The one exception to the 24 GB rule: the SYCL reader has run on a 8 GB A750 only (INTEL_GPU_READER_BY_DEFAULT)."""
+        """Intel Arc keeps the CPU reader by default unless INTEL_GPU_READER_BY_DEFAULT is set."""
         self.assertFalse(VR.INTEL_GPU_READER_BY_DEFAULT)
         for vram in (8, 16, 24, 32):
             self.assertEqual(VR.default_mode(vram, "intel"), "cpu")
@@ -151,7 +149,7 @@ class Choose(unittest.TestCase):
         self.assertEqual(VR.wanted("yes", 32), "gpu")                        # other makes: unchanged
         with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", True):
             self.assertEqual(VR.default_mode(32, "intel"), "gpu")
-            self.assertEqual(VR.default_mode(8, "intel"), "cpu")              # with the exception off, the 24 GB rule is the same as for every make
+            self.assertEqual(VR.default_mode(8, "intel"), "gpu")
 
     def test_the_sycl_reader_is_the_gpu_reader_of_an_intel_folder(self):
         d = folder("strata-vision", "strata-vision-sycl")
@@ -248,7 +246,7 @@ class MacReader(unittest.TestCase):
             self.assertEqual(VR.wanted("yes", ram, unified=True), "gpu", ram)
         self.assertEqual(VR.wanted("cpu", 32, unified=True), "cpu")             # asked for: kept
         self.assertEqual(VR.wanted("off", 32, unified=True), "none")
-        self.assertEqual(VR.default_mode(16), "cpu")                           # a 16 GB card of a PC still follows the 24 GB rule
+        self.assertEqual(VR.default_mode(16), "gpu")
 
     def test_the_one_program_is_both_readers_and_its_own_fallback(self):
         d = folder("strata", "strata-vision")

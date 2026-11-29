@@ -20,9 +20,9 @@
 namespace ink2 {
 
 // Same number as strata_control/vision_reader.py GPU_MIN_VRAM_GB.
-constexpr double kVisionGpuMinGiB = 23.5;
+constexpr double kVisionGpuMinGiB = 0.0;
 // Qwen's idle time before the elastic reader gives its VRAM back.
-constexpr int kVisionIdleSecondsDefault = 120;
+constexpr int kVisionIdleSecondsDefault = 0;
 // Same as strata_control/vision_reader.py INTEL_GPU_READER_BY_DEFAULT.
 constexpr bool kVisionIntelGpuByDefault = false;
 

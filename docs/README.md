@@ -20,6 +20,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
 
 | Hardware | Guide |
 | --- | --- |
+| NVIDIA RTX 4080 (16 GB) optimizations (this fork) | [RTX 4080 multimodal & long-context guide](RTX4080_OPTIMIZATIONS.md) |
 | NVIDIA RTX 20 / 30 / 40 / 50 | [Install](INSTALL.md#what-you-need) |
 | AMD Radeon (RX and AI PRO R9700) | [AMD / HIP](AMD_HIP.md) |
 | AMD Ryzen AI Max / Strix Halo | [Strix Halo](STRIX_HALO.md), [on Windows](STRIX_HALO_WINDOWS.md) |

@@ -1,5 +1,7 @@
 # AGENTS.md
 
+> **Fork note (`StrataRTX4080`):** This repository ([pond41jp/StrataRTX4080](https://github.com/pond41jp/StrataRTX4080)) includes NVIDIA RTX 4080 (16 GB, `sm_89`) optimizations for multimodal & long-context coding agents (GPU Vision unlocked & kept resident below 24 GB VRAM, content-hashed image KV prefix caching with ViT skip, 4-point rolling host-RAM milestone KV checkpoints, and `COMPACT_HYBRID` + explicit `--vram-experts-gb` cap support). Read **[docs/RTX4080_OPTIMIZATIONS.md](docs/RTX4080_OPTIMIZATIONS.md)** for architecture details, flags, and measured RTX 4080 benchmarks.
+
 Version 0.2.23, engine 0.1.70. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.

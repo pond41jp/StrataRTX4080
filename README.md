@@ -25,6 +25,16 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **StrataRTX4080 Fork Overview / 本フォークの趣旨**
+>
+> This repository ([pond41jp/StrataRTX4080](https://github.com/pond41jp/StrataRTX4080)) is an optimization fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) tailored for **NVIDIA GeForce RTX 4080 (16 GB, `sm_89`)** systems running long-context multimodal coding agents (e.g., OpenCode + `Inkling-2-Mini SQ-15` at 128K context with GPU Vision):
+> - **GPU Vision unlocked & kept resident on < 24 GB GPUs** (`0.1–0.5 s` CUDA Tensor Core ViT without 120 s idle unload/reload cycles).
+> - **Content-hashed multimodal KV prefix cache & ViT skip** so screenshots in chat/agent history no longer invalidate the KV cache (`cache.read: 0`).
+> - **4-point rolling milestone KV checkpoints** (`4K`, `8K`, odd/even `16K` multiples in host RAM, zero extra VRAM) rescuing 70–85% of the KV cache when coding agents prune or compact mid-history tool outputs.
+> - **`COMPACT_HYBRID` + explicit `--vram-experts-gb` cap** freeing `1.0 GiB` trunk VRAM so all 128K Global KV stays in VRAM and Windows WDDM paging is avoided (`3.3x` faster 48K prefill and `+26–30%` faster 35K–54K decode).
+>
+> **日本語:** RTX 4080（16 GB）環境で画像検証を伴う長文コーディングエージェントを最速・安定動作させるための最適化フォークです。変更詳細・起動設定・実測値は **[docs/RTX4080_OPTIMIZATIONS.md](docs/RTX4080_OPTIMIZATIONS.md)** を参照してください。
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

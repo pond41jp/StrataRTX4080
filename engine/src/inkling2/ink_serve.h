@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -477,15 +478,28 @@ struct ActiveReq {
     SampleOpts s;
     std::mt19937_64 rng;
     std::vector<int32_t> prompt_ids;
+    std::vector<uint64_t> prompt_keys;        // text_token_key(id) or image_token_key(hash, h, w, patch) for KV prefix matching
     std::vector<int32_t> prompt_img_idx;
     std::vector<float> img_embeds;
     std::vector<int32_t> hist;
     std::vector<int32_t> gen_ids;
-    std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
-    std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
+    std::vector<uint64_t> cached_prefix;      // token/image keys currently resident in slot KV
+    std::vector<uint64_t> prompt_ckpt_prefix; // prompt-end checkpoint prefix saved before generation (#6627)
     int reused_tokens = 0;                    // prefix tokens reused for this request
-    std::vector<int32_t> shared_prefix;
+    std::vector<uint64_t> shared_prefix;
+    struct MilestoneCkpt {
+        int pos = 0;
+        std::vector<uint64_t> prefix;
+    };
+    std::array<MilestoneCkpt, InkBackend::kMaxMilestoneCkpts> milestones;
+    void clear_milestones() {
+        for (auto& m : milestones) {
+            m.pos = 0;
+            m.prefix.clear();
+        }
+    }
     int pin = 0;
+    bool no_ckpt = false;
     bool shared_pending = false;
     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
@@ -504,6 +518,30 @@ struct ActiveReq {
     int gov_win_emit = 0;      // tokens those steps produced
     double gov_gain = -1.0;    // smoothed gain of the last windows (< 0: none yet)
 };
+
+inline int milestone_slot_for_pos(int pos) noexcept {
+    if (pos == 4096) return 0;   // system prompt anchor
+    if (pos == 8192) return 1;   // system + tools + initial user/image anchor (survives compaction!)
+    if (pos >= 16384 && (pos % 16384) == 0) return ((pos / 16384) & 1) ? 2 : 3;  // rolling odd/even 16K boundaries
+    return -1;
+}
+
+inline int next_milestone_pos(const ActiveReq& rq) noexcept {
+    if (rq.no_ckpt || rq.ckpt_at <= 4096) return 0;
+    const int cur = rq.prefill_pos;
+    int cand = 0;
+    if (cur < 4096) cand = 4096;
+    else if (cur < 8192) cand = 8192;
+    else cand = ((cur / 16384) + 1) * 16384;
+    while (cand > 0 && cand < rq.ckpt_at) {
+        const int idx = milestone_slot_for_pos(cand);
+        if (idx >= 0 && rq.milestones[idx].pos != cand) return cand;
+        if (cand == 4096) cand = 8192;
+        else if (cand == 8192) cand = 16384;
+        else cand += 16384;
+    }
+    return 0;
+}
 
 struct ServeConfig {
     std::string model_path;
@@ -680,41 +718,32 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.gen_ids.clear();
         rq.img_embeds.clear();
         rq.prompt_img_idx.clear();
+        rq.prompt_keys.clear();
 
+        std::vector<ImageRec> recs;
+        std::vector<int> img_starts;
         if (!pg.images.empty()) {
             if (!images_ok) {
                 err = "image: engine started without --vision Inkling-2-Mini-Vision.strata";
                 rq.active = false;
                 return false;
             }
-            std::vector<ImageRec> recs;
             for (const auto& f : pg.images) {
                 ImageRec rc;
                 if (!prepare_picture(f, vprobe.c, rc, err)) { rq.active = false; return false; }
                 recs.push_back(std::move(rc));
             }
-            if (!expand_image_pads(pg.ids, c.image_token_id, recs, rq.prompt_ids, rq.prompt_img_idx, err)) {
+            if (!expand_image_pads(pg.ids, c.image_token_id, recs, rq.prompt_ids, rq.prompt_img_idx, err, &rq.prompt_keys, &img_starts)) {
                 rq.active = false;
                 return false;
-            }
-            // Encode images (try GPU backend first, fallback to CPU ViT)
-            for (size_t k = 0; k < recs.size(); ++k) {
-                std::vector<float> emb;
-                std::string verr;
-                if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
-                    if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
-                        vision_gpu_failed_noted = true;
-                        fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
-                    }
-                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                    if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
-                }
-                rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
-                proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
         } else {
             rq.prompt_ids = pg.ids;
             rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
+            rq.prompt_keys.resize(rq.prompt_ids.size());
+            for (size_t i = 0; i < rq.prompt_ids.size(); ++i) {
+                rq.prompt_keys[i] = text_token_key(rq.prompt_ids[i]);
+            }
         }
 
         rq.prompt_len = static_cast<int>(rq.prompt_ids.size());
@@ -723,7 +752,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
-        if (pg.images.empty() && pg.pin >= rq.prompt_len) {
+        if (pg.pin >= rq.prompt_len) {
             err = "bad pin boundary";
             rq.active = false;
             return false;
@@ -731,45 +760,67 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+        // Image tokens carry their content hash + grid + patch key in prompt_keys, so multimodal histories
+        // reuse KV safely and never collide across different images.
         int reuse = 0;
-        if (pg.images.empty()) {
+        {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
                 int m = 0;
-                while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
+                while (m < clen && rq.cached_prefix[m] == rq.prompt_keys[m]) ++m;
                 if (m == clen) full_match = clen;
             }
             int ckpt_match = 0;
             if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
                 const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
                 int m = 0;
-                while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
+                while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_keys[m]) ++m;
                 if (m == plen) ckpt_match = plen;
             }
             int shared_match = 0;
             if (pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
-                std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
+                std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_keys.begin())) {
                 shared_match = pg.pin;
             }
-            if (shared_match > full_match && shared_match > ckpt_match &&
-                backend.restore_shared_checkpoint(rq.slot, shared_match)) {
-                reuse = shared_match;
-                rq.cached_prefix = rq.shared_prefix;
-                // The next branch overwrites global KV after the shared boundary.
-                rq.prompt_ckpt_prefix.clear();
-            } else if (full_match > 0 && full_match >= ckpt_match) {
-                reuse = full_match;
-            } else if (ckpt_match > 0 && backend.restore_prompt_checkpoint(rq.slot, ckpt_match)) {
-                reuse = ckpt_match;
-                rq.cached_prefix = rq.prompt_ckpt_prefix;
-            } else if (shared_match > 0 && shared_match > full_match &&
-                       backend.restore_shared_checkpoint(rq.slot, shared_match)) {
-                reuse = shared_match;
-                rq.cached_prefix = rq.shared_prefix;
-                rq.prompt_ckpt_prefix.clear();
-            } else if (full_match > 0) {
-                reuse = full_match;
+            int ms_match = 0, ms_best_idx = -1;
+            for (int mi = 0; mi < InkBackend::kMaxMilestoneCkpts; ++mi) {
+                const auto& ms = rq.milestones[mi];
+                if (ms.pos > ms_match && ms.pos < rq.prompt_len && static_cast<int>(ms.prefix.size()) == ms.pos) {
+                    int m = 0;
+                    while (m < ms.pos && ms.prefix[m] == rq.prompt_keys[m]) ++m;
+                    if (m == ms.pos) {
+                        ms_match = ms.pos;
+                        ms_best_idx = mi;
+                    }
+                }
+            }
+            // Try candidates in descending order of reusable prefix length
+            struct Cand { int kind; int len; }; // 0=full, 1=ckpt, 2=shared, 3=milestone
+            Cand cands[4] = {{0, full_match}, {1, ckpt_match}, {2, shared_match}, {3, ms_match}};
+            std::sort(cands, cands + 4, [](const Cand& a, const Cand& b) {
+                return a.len != b.len ? (a.len > b.len) : (a.kind < b.kind);
+            });
+            for (const auto& cd : cands) {
+                if (cd.len <= 0) break;
+                if (cd.kind == 0) {
+                    reuse = cd.len;
+                    break;
+                } else if (cd.kind == 1 && backend.restore_prompt_checkpoint(rq.slot, cd.len)) {
+                    reuse = cd.len;
+                    rq.cached_prefix = rq.prompt_ckpt_prefix;
+                    break;
+                } else if (cd.kind == 2 && backend.restore_shared_checkpoint(rq.slot, cd.len)) {
+                    reuse = cd.len;
+                    rq.cached_prefix = rq.shared_prefix;
+                    rq.prompt_ckpt_prefix.clear();
+                    break;
+                } else if (cd.kind == 3 && ms_best_idx >= 0 && backend.restore_milestone_checkpoint(rq.slot, ms_best_idx, cd.len)) {
+                    reuse = cd.len;
+                    rq.cached_prefix = rq.milestones[ms_best_idx].prefix;
+                    rq.prompt_ckpt_prefix.clear();
+                    break;
+                }
             }
         }
         if (reuse == 0) {
@@ -777,17 +828,71 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.cached_prefix.clear();
             rq.prompt_ckpt_prefix.clear();
             rq.shared_prefix.clear();
+            rq.clear_milestones();
         } else {
             proto("RESUME %d", reuse);
         }
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
-        rq.pin = pg.images.empty() ? pg.pin : 0;
+        if (reuse < static_cast<int>(rq.prompt_ckpt_prefix.size())) rq.prompt_ckpt_prefix.clear();
+        for (auto& ms : rq.milestones) {
+            if (ms.pos > reuse) {
+                ms.pos = 0;
+                ms.prefix.clear();
+            }
+        }
+
+        // Encode only images that extend past the reused KV prefix (skip ViT for already-cached history images).
+        if (!pg.images.empty()) {
+            rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
+            int32_t row_cursor = 0;
+            for (size_t k = 0; k < recs.size(); ++k) {
+                const int n_tok = recs[k].num_lm_tokens();
+                const int img_start = img_starts[k];
+                const int img_end = img_start + n_tok;
+                if (img_end > reuse) {
+                    std::vector<float> emb;
+                    std::string verr;
+                    if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
+                        if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
+                            vision_gpu_failed_noted = true;
+                            fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
+                        }
+                        if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) {
+                            backend.reset_slot(rq.slot);
+                            rq.cached_prefix.clear();
+                            rq.prompt_ckpt_prefix.clear();
+                            rq.shared_prefix.clear();
+                            rq.clear_milestones();
+                            rq.active = false;
+                            return false;
+                        }
+                        if (!cpu_vit.encode(recs[k], emb, err)) {
+                            backend.reset_slot(rq.slot);
+                            rq.cached_prefix.clear();
+                            rq.prompt_ckpt_prefix.clear();
+                            rq.shared_prefix.clear();
+                            rq.clear_milestones();
+                            rq.active = false;
+                            return false;
+                        }
+                    }
+                    rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
+                    for (int i = 0; i < n_tok; ++i) {
+                        rq.prompt_img_idx[img_start + i] = row_cursor++;
+                    }
+                }
+                proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, n_tok);
+            }
+        }
+
+        rq.pin = pg.pin;
+        rq.no_ckpt = pg.no_ckpt;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
-        rq.ckpt_at = pg.images.empty() ? prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token) : rq.prompt_len - 1;
-        rq.ckpt_pending = (pg.images.empty() && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
+        rq.ckpt_at = prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token);
+        rq.ckpt_pending = (!pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
@@ -846,10 +951,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
+                    reqs[s].clear_milestones();
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
                         std::string berr;
                         if (backend.bco_prewarm(s, cids.data(), static_cast<int>(cids.size()), berr)) {
-                            reqs[s].cached_prefix = cids;
+                            reqs[s].cached_prefix.resize(cids.size());
+                            for (size_t i = 0; i < cids.size(); ++i) reqs[s].cached_prefix[i] = text_token_key(cids[i]);
                         }
                     }
                     proto("BCOK %d %zu", s, cids.size());
@@ -986,7 +1093,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         const int32_t tok = emitted[i];
                         rq.hist.push_back(tok);
                         rq.gen_ids.push_back(tok);
-                        rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
+                        rq.cached_prefix.push_back(text_token_key(i == 0 ? rq.next_tok : emitted[i - 1]));
                         ++rq.generated;
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
@@ -1038,7 +1145,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         const int32_t tok = emitted[i];
                         rq.hist.push_back(tok);
                         rq.gen_ids.push_back(tok);
-                        rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
+                        rq.cached_prefix.push_back(text_token_key(i == 0 ? rq.next_tok : emitted[i - 1]));
                         ++rq.generated;
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
@@ -1093,6 +1200,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.cached_prefix.clear();
                         rq.prompt_ckpt_prefix.clear();
                         rq.shared_prefix.clear();
+                        rq.clear_milestones();
                         backend.reset_slot(rq.slot);
                         finish_req(rq, "nonfinite");
                         done = true;
@@ -1104,7 +1212,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
                     rq.hist.push_back(tok);
                     rq.gen_ids.push_back(tok);
-                    rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
+                    rq.cached_prefix.push_back(text_token_key(i == 0 ? rq.next_tok : draft_ids[i - 1]));
                     ++rq.generated;
                     if (rq.is_solo) proto("T %d", tok);
                     else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
@@ -1180,7 +1288,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             const int32_t tok = bs_emit[static_cast<size_t>(b) * 8 + i];
                             rq.hist.push_back(tok);
                             rq.gen_ids.push_back(tok);
-                            rq.cached_prefix.push_back(i == 0 ? rq.next_tok : bs_emit[static_cast<size_t>(b) * 8 + i - 1]);
+                            rq.cached_prefix.push_back(text_token_key(i == 0 ? rq.next_tok : bs_emit[static_cast<size_t>(b) * 8 + i - 1]));
                             ++rq.generated;
                             ++kept;
                             if (i + 1 < ne) ++rq.drafts_accepted;
@@ -1264,6 +1372,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                         take = std::min(take, rq.pin - rq.prefill_pos);
                     }
+                    if (const int next_ms = next_milestone_pos(rq); next_ms > rq.prefill_pos) {
+                        take = std::min(take, next_ms - rq.prefill_pos);
+                    }
                     const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                     if (!rq.img_embeds.empty()) {
                         merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
@@ -1298,6 +1409,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         }
                         if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                             take = std::min(take, rq.pin - rq.prefill_pos);
+                        }
+                        if (const int next_ms = next_milestone_pos(rq); next_ms > rq.prefill_pos) {
+                            take = std::min(take, next_ms - rq.prefill_pos);
                         }
                         const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                         if (!rq.img_embeds.empty()) {
@@ -1362,7 +1476,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         for (int s = 0; s < P; ++s) {
             if (prefill_fed[s] > 0) {
                 auto& rq = reqs[s];
-                for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_ids[rq.prefill_pos + k]);
+                for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_keys[rq.prefill_pos + k]);
                 rq.prefill_pos += prefill_fed[s];
                 rq.cur_pos = rq.prefill_pos;
                 rq.prompt_ms += step_ms;
@@ -1370,7 +1484,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.shared_pending = false;
                     rq.shared_prefix.clear();
                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
-                        rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
+                        rq.shared_prefix.assign(rq.prompt_keys.begin(), rq.prompt_keys.begin() + rq.pin);
+                    }
+                }
+                if (const int ms_idx = milestone_slot_for_pos(rq.prefill_pos);
+                    !rq.no_ckpt && ms_idx >= 0 && rq.prefill_pos < rq.ckpt_at && rq.milestones[ms_idx].pos != rq.prefill_pos) {
+                    rq.milestones[ms_idx].pos = 0;
+                    rq.milestones[ms_idx].prefix.clear();
+                    if (backend.save_milestone_checkpoint(rq.slot, ms_idx, rq.prefill_pos)) {
+                        rq.milestones[ms_idx].pos = rq.prefill_pos;
+                        rq.milestones[ms_idx].prefix.assign(rq.prompt_keys.begin(), rq.prompt_keys.begin() + rq.prefill_pos);
                     }
                 }
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
@@ -1378,7 +1501,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const int ckpt_pos = rq.ckpt_at;   // the prompt end - 1, or the tail-role checkpoint (#7241)
                     const double admit_c0 = now_s();
                     if (backend.save_prompt_checkpoint(rq.slot, ckpt_pos)) {
-                        rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + ckpt_pos);
+                        rq.prompt_ckpt_prefix.assign(rq.prompt_keys.begin(), rq.prompt_keys.begin() + ckpt_pos);
                     }
                     admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
                 }
@@ -1410,13 +1533,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
                 rq.shared_prefix.clear();
+                rq.clear_milestones();
                 backend.reset_slot(rq.slot);
                 finish_req(rq, "nonfinite");
                 continue;
             }
             const bool just_finished_prefill = (prefill_fed[s] > 0);
             if (!just_finished_prefill) {
-                rq.cached_prefix.push_back(rq.next_tok);
+                rq.cached_prefix.push_back(text_token_key(rq.next_tok));
                 ++rq.cur_pos;
             }
             if (rq.max_new == 0) {

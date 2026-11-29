@@ -49,8 +49,7 @@ and test-starts it before using it.
    picture reader, 0.9 GB).
 4. **Context** (8K to 512K, with the extra memory each costs) and the memory format (`m`: 8-bit or 4-bit).
 5. **Pictures:** only for models that can read them. They are on by default (`--vision off` or "No" turns them off). The
-   reader adds about 0.9 GB. It runs on the CPU for a card under 24 GB and on the graphics card from 24 GB (about 1 to 1.4 GB kept
-   free). The rule is in `terminal/strata_control/vision_reader.py`. `--vision gpu` or `--vision cpu` overrides it per model. If the
+   reader adds about 0.6 to 0.9 GB. In this fork it runs on the graphics card by default on NVIDIA, AMD and Mac (falling back to the CPU if VRAM is insufficient; Intel Arc defaults to CPU), and stays resident once loaded (`--vision-idle-s 0`). The rule is in `terminal/strata_control/vision_reader.py` ([RTX4080_OPTIMIZATIONS.md](RTX4080_OPTIMIZATIONS.md)). `--vision gpu` or `--vision cpu` overrides it per model. If the
    engine package has no picture reader, pictures default to off and the screen says so.
 6. **Parallel requests:** "fit to your card" (12 GB: 1, 20: 2, 24: 3, 32 and more: 4; one when the DFlash2 drafter is used) or a number from 1 to 8, with a warning
    if it will not fit. Check the effective slots after startup.

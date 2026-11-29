@@ -127,6 +127,18 @@ public:
         return false;
     }
 
+    // Rolling intermediate milestone checkpoints (4K, 8K, odd-16K, even-16K) so mid-prompt tool pruning or compaction
+    // resumes from the nearest intact boundary instead of recomputing 40K-60K tokens from 0.
+    static constexpr int kMaxMilestoneCkpts = 4;
+    virtual bool save_milestone_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+    virtual bool restore_milestone_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+
     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
     virtual bool dspark_ready() const { return false; }
 

@@ -1148,8 +1148,8 @@ them. The app, `strata launch` and setup use one rule for the reader:
 
 | Graphics memory | Default reader | Cost |
 | --- | --- | --- |
-| Under 24 GB (NVIDIA and AMD) | CPU reader | Nothing from the card, so the experts keep their room. About 3 s for a 300-token picture on 8 cores; more tokens take longer in proportion. |
-| 24 GB or more | The card's reader, started by the first picture and stopped after 120 s without one (NVIDIA, one GPU) | 0.1-0.5 s per picture (up to 1,024 image tokens) once it runs, 1.2-1.4 s more for the first picture after a stop. It holds about 1.3 GB of VRAM only while pictures are being read; a start with no room is read on the CPU. On AMD, Intel and a Mac the reader stays on the card as before. |
+| NVIDIA and AMD (any VRAM; falls back to CPU if VRAM is full) | The card's reader, started on the first picture and kept resident once loaded (`--vision-idle-s 0` default on NVIDIA Inkling; `--vision cpu` forces CPU) | 0.1-0.5 s per picture (up to 1,024 image tokens) once loaded, ~0.8-1.4 s on the first picture. Holds ~0.6-1.3 GB of VRAM (already reserved from the expert budget on `strata-inkling`); if there is no room, the engine falls back to the CPU reader automatically. |
+| Intel Arc | CPU reader by default (`--vision gpu` opts into SYCL) | Nothing from the card unless `--vision gpu` is requested. |
 | Mac | The GPU (Metal) | Whatever its memory. |
 
 Switch pictures off with `--vision no` (or "No" in the app and `strata launch`), or pick the reader with `--vision gpu` or
@@ -1158,7 +1158,10 @@ the engine. Where no reader exists, pictures stay off and the screen says so (th
 card's reader is `strata-vision-hip`; if it cannot start, the server starts the CPU reader and prints one line ([AMD_HIP.md](AMD_HIP.md)).
 
 A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
-every turn, is encoded once.
+every turn, is encoded once. On `strata-inkling`, image tokens are keyed in the KV prefix cache by a 64-bit content hash, grid
+dimensions and patch index (skipping ViT re-encoding for cached history images), and each slot also keeps up to four rolling
+host-RAM milestone KV checkpoints (`4096`, `8192`, and odd/even `16384` boundaries) so mid-history tool pruning or compaction
+resumes from the nearest boundary instead of recomputing from token 0 ([RTX4080_OPTIMIZATIONS.md](RTX4080_OPTIMIZATIONS.md)).
 
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)
 

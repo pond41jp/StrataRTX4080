@@ -25,6 +25,16 @@
 
 **無料でオープンソース。自分の環境で動かせます。** デスクトップで、またはお好みのコーディングツールと一緒に Strata を使えます。アカウントは不要です。
 
+> **StrataRTX4080 フォークの趣旨**
+>
+> 本リポジトリ（[pond41jp/StrataRTX4080](https://github.com/pond41jp/StrataRTX4080)）は、**NVIDIA GeForce RTX 4080（16 GB VRAM / Ada Lovelace `sm_89`）** 環境において、スクリーンショット検証を伴う長文コーディングエージェント（OpenCode ＋ `Inkling-2-Mini SQ-15` 128Kコンテキスト等）を最高速度で安定稼働させるための [Niko1221/Strata](https://github.com/Niko1221/Strata) 最適化フォークです。
+> - **24 GB未満でのGPU Vision制限を解除しVRAM常駐化**（CPU数秒 → GPU `0.1〜0.5秒`、120秒ごとの解放・再ロード遅延も廃止）
+> - **画像コンテンツハッシュ付きマルチモーダルKVキャッシュ＆ViT再実行スキップ**（履歴への画像混入による `cache.read: 0` 全滅を解消）
+> - **4地点の段階KVチェックポイント（ホストRAM保持・追加VRAMゼロ）**（エージェントの途中ツール出力整理や `compaction` 時の5〜6分間のゼロ再計算を回避）
+> - **`COMPACT_HYBRID` と明示的 `--vram-experts-gb` 上限の併用対応**（Trunkを `1.0 GiB` 削減して128K全域KVのVRAM保持とWindows WDDM退避回避を両立し、48K Prefill 約3.3倍・長文Decode +27〜30%高速化）
+>
+> アーキテクチャ変更の詳細・推奨プリセット・実機ベンチマーク結果は **[../RTX4080_OPTIMIZATIONS.md](../RTX4080_OPTIMIZATIONS.md)** をご覧ください。
+
 ## モデル
 
 まず **ISTA-DASLab** をおすすめします。次に **Unsloth** などの提供元です。メモリに収まる互換モデルがある場合に選べます。

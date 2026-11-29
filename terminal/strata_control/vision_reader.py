@@ -35,7 +35,7 @@ GPU_READERS = (GPU_READER, SYCL_READER)       # the GPU reader of an engine fold
 #: of card.  A person can switch it per model (--vision gpu / --vision cpu, the Pictures step); what was asked for is kept.
 #: Owner rule 2026-11-01: the reader lives in RAM, not VRAM.  The GPU reader of an NVIDIA card with one GPU is therefore started by the first picture and
 #: stopped when idle (serve/server.py apply_vision_defaults), with the CPU reader (the same program without --gpu) when the card has no room.
-GPU_MIN_VRAM_GB = 23.5
+GPU_MIN_VRAM_GB = 0.0
 
 #: The one exception to that rule.  An Intel Arc of 24 GB or more keeps the CPU reader by default: the SYCL GPU reader works (tested on an A750,
 #: forced with --vision gpu: 0.16 s a picture against 1.7 s on the CPU, embeddings cosine >= 0.995 to the CPU reader's) but it needs the oneAPI
@@ -74,7 +74,7 @@ INKLING_READER_FLAG = "--vision-reader"
 INKLING_IDLE_FLAG = "--vision-idle-s"
 #: Seconds without a picture before the NVIDIA (one GPU) reader gives its memory back; the same number as the Qwen reader's "elastic_idle_s" default and
 #: the engine's kVisionIdleSecondsDefault.
-ELASTIC_IDLE_S_DEFAULT = 120
+ELASTIC_IDLE_S_DEFAULT = 0
 #: What the Inkling GPU reader holds while it works (its weights, 0.64 GB, and the buffers of a 1,024-token picture): the engine keeps this much out of the experts' budget.
 INKLING_READER_GB = 1.1
 
@@ -255,8 +255,10 @@ def inkling_lines(asked: str | None, mode: str | None, vram_gb: float | None, ma
         return [(False, "images: off (no picture reader is installed)")]
     if mode is None:
         return [(False, "images: on; the engine picks the picture reader by the card's memory (the CPU under 24 GB, the GPU from 24 GB; --vision gpu or --vision cpu sets it)")]
+    idle_phrase = (f"taken off after {ELASTIC_IDLE_S_DEFAULT // 60} minutes without one"
+                   if ELASTIC_IDLE_S_DEFAULT > 0 else "kept on the card once loaded")
     cost = (f"about {INKLING_READER_GB:.1f} GB of VRAM while it reads"
-            + (f", put on the card with the first picture and taken off after {ELASTIC_IDLE_S_DEFAULT // 60} minutes without one" if backend == "cuda" else ""))
+            + (f", put on the card with the first picture and {idle_phrase}" if backend == "cuda" else ""))
     if mac:
         lines = [(False, "images: Inkling-2-Mini reads pictures on the Mac's GPU (the memory is shared, a fraction of a second per picture)")]
         if mode == "cpu":
