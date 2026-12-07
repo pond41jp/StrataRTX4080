@@ -117,3 +117,19 @@ cmake --build build-inkling --target strata-inkling -j8
 | **True Decode Speed (`35K–50K` ctx)** | — | `27.5 tok/s` | **`35.6 tok/s` (+29.5%)** |
 | **True Decode Speed (`50K–54K` ctx)** | — | `26.3 tok/s` | **`33.3 tok/s` (+26.6%, up to `40.8 tok/s`)** |
 | **GPU Vision Unload/Reload Cycles** | CPU only | `10` cycles (`120 s` timeout) | **`0` cycles (loaded once in `0.80 s`, resident)** |
+
+---
+
+## Operations & Troubleshooting Notes / 運用・トラブルシューティング
+
+### 1. Preventing Official Auto-Updates from Overwriting Local `StrataMod` Builds
+- **Cause:** `shape_engine.py` (`update_one()` / `_prune()` with `KEEP_VERSIONS = 2`) compares installed engine versions numerically and prunes older folders without checking `pinned` status. When an official release has a higher version (e.g., `0.1.73 > 0.1.70`), the updater downloads it and deletes the local `0.1.70-windows-x86_64-cuda-local` folder.
+- **Fix:** Install the rebuilt local engine under a higher version tag such as `0.99.71-windows-x86_64-cuda-local` and activate it with `strata components use 0.99.71`. Because `0.99.71` sorts newer than `0.1.x` / `0.2.x` releases, startup update checks return `current` without downloading or pruning the local build.
+
+### 2. Changing the Listen Port & OpenCode Endpoint
+- The launch preset (`%APPDATA%\Strata\launch-presets\sq-15-128k.json`) controls `"port"` (e.g. `8080` instead of `47831`).
+- Verify with `strata launch --preset "SQ-15 128K" --plan` and ensure OpenCode's provider `baseURL` in `~/.config/opencode/opencode.jsonc` matches (`http://127.0.0.1:8080/v1`).
+
+### 3. Long-Context Stability in OpenCode (128K Window & Compaction)
+- **Do not expand past `128K` (`131072`):** On 16 GB VRAM (`k8v8`), tokens beyond ~75K already spill to host RAM, and letting uncompacted history grow above ~100K–118K degrades attention and triggers repetitive tool-call loops.
+- **Enable auto-compaction with explicit `limit.context`:** In `~/.config/opencode/opencode.jsonc`, keep `"compaction": { "auto": true, "buffer": 60548 }` and ensure every active model entry defines `"limit": { "context": 131072, "output": 16384 }` so auto-compaction triggers around ~70K tokens instead of stalling near 118K. For milestone handoffs, start a fresh session from `handoff.md`.
