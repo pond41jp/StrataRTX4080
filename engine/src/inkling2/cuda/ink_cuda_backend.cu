@@ -22,6 +22,7 @@
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <cmath>
@@ -475,7 +476,8 @@ public:
         // A positive expert budget skips COMPACT in the native single-GPU loader, including its refusal checks.
         // Clear the dependent fast paths before choosing the K/V format, workspace reserve and drafting policy.
         if (mf.is_native_strata() && all_gpus.size() == 1 && opts.layer_split.empty() &&
-            opts.vram_experts_gb > 0.0 && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+            opts.vram_experts_gb > 0.0 && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram &&
+            !strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_hybrid) {
             std::fprintf(stderr, "[Ink5060Ti] COMPACT refused: --vram-experts-gb %.2f skips the compact layout; the old path (every RTX 50 part off) runs\n",
                          opts.vram_experts_gb);
             strata::ink::sm120_compact_refuse(gpu_id_);
@@ -699,7 +701,7 @@ public:
                 vit_planned_ = true;
                 vit_path_ = opts.vision_path;
                 const bool shares_ram = prop.integrated != 0;
-                vit_elastic_ = (all_gpus.size() == 1) && !shares_ram && opts.vision_idle_s != 0;
+                vit_elastic_ = (all_gpus.size() == 1) && !shares_ram && vit_idle_s_ > 0.0;
                 const size_t room = (size_t)vinfo.sec1_len + strata::ink::InkVisionCuda::activation_bytes(
                                         vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc)) + (64ull << 20);
                 min_reserve_bytes += room;
@@ -925,6 +927,7 @@ public:
         snap_M_.assign(max_slots_, 0);
         prompt_ckpts_.assign(max_slots_, PromptCkpt{});
         shared_ckpts_.assign(max_slots_, PromptCkpt{});
+        milestone_ckpts_.assign(max_slots_, {});
         slot_hists_.assign(max_slots_, {});
         c64_gov_steps_ = 0; c64_gov_emit_sum_ = 0.0; c64_gov_disabled_ = false;
         initialized_ = true;
@@ -951,6 +954,7 @@ public:
             snap_active_[slot] = false;
             if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot] = PromptCkpt{};
             if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot] = PromptCkpt{};
+            if (slot < (int)milestone_ckpts_.size()) milestone_ckpts_[slot] = {};
             if (slot == 0) tree_snap_ready_ = false;
         }
     }
@@ -961,6 +965,9 @@ public:
         snap_active_[slot] = false;
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
+        if (slot < (int)milestone_ckpts_.size()) {
+            for (auto& m : milestone_ckpts_[slot]) m.valid = false;
+        }
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (bspec_) bspec_->reset_slot(slot);
@@ -982,6 +989,16 @@ public:
     }
     bool restore_shared_checkpoint(int slot, int seq_len) override {
         return restore_checkpoint(slot, seq_len, true);
+    }
+    bool save_milestone_checkpoint(int slot, int idx, int seq_len) override {
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || idx < 0 || idx >= kMaxMilestoneCkpts) return false;
+        if (slot >= (int)milestone_ckpts_.size()) return false;
+        return save_checkpoint_obj(slot, seq_len, milestone_ckpts_[slot][idx]);
+    }
+    bool restore_milestone_checkpoint(int slot, int idx, int seq_len) override {
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || idx < 0 || idx >= kMaxMilestoneCkpts) return false;
+        if (slot >= (int)milestone_ckpts_.size()) return false;
+        return restore_checkpoint_obj(slot, seq_len, milestone_ckpts_[slot][idx]);
     }
 
     // Layer split (--layer-split, 2+ GPUs): visit v's ShortConv state and SWA ring live on the GPU of the stage that owns its layer, so the
@@ -1017,10 +1034,27 @@ public:
         }
     }
 
+    struct PromptCkpt {
+        bool valid = false;
+        bool has_dspark = false;
+        int seq_len = 0;
+        int swa_start = 0;
+        int swa_len = 0;
+        strata::ink::PinnedVec<float> sconv;
+        strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
+        strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
+        strata::ink::PinnedVec<float> dspark_frnn;
+    };
+
     bool save_checkpoint(int slot, int seq_len, bool shared) {
+        if (!initialized_ || slot < 0 || slot >= max_slots_) return false;
+        auto& ck = (shared ? shared_ckpts_ : prompt_ckpts_)[slot];
+        return save_checkpoint_obj(slot, seq_len, ck);
+    }
+
+    bool save_checkpoint_obj(int slot, int seq_len, PromptCkpt& ck) {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         if (seq_len <= 0 || max_slots_ > 8) return false;
-        auto& ck = (shared ? shared_ckpts_ : prompt_ckpts_)[slot];
         ck.valid = false;
         ck.seq_len = seq_len;
         if (model_.ls_active) ckpt_sync();             // the stage streams finished the step before the state is read
@@ -1135,10 +1169,14 @@ public:
     }
 
     bool restore_checkpoint(int slot, int seq_len, bool shared) {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
+        if (!initialized_ || slot < 0 || slot >= max_slots_) return false;
         const auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
         if (slot >= (int)ckpts.size()) return false;
-        const auto& ck = ckpts[slot];
+        return restore_checkpoint_obj(slot, seq_len, ckpts[slot]);
+    }
+
+    bool restore_checkpoint_obj(int slot, int seq_len, const PromptCkpt& ck) {
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         if (!ck.valid || ck.seq_len != seq_len) return false;
         snap_active_[slot] = false;
         if (slot == 0) tree_snap_ready_ = false;
@@ -2924,20 +2962,9 @@ private:
         model_.free_all();
         prompt_ckpts_.clear();
         shared_ckpts_.clear();
+        milestone_ckpts_.clear();
         initialized_ = false;
     }
-
-    struct PromptCkpt {
-        bool valid = false;
-        bool has_dspark = false;
-        int seq_len = 0;
-        int swa_start = 0;
-        int swa_len = 0;
-        strata::ink::PinnedVec<float> sconv;
-        strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
-        strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
-        strata::ink::PinnedVec<float> dspark_frnn;
-    };
     // #7620: a parked conversation: the slot's prompt-end checkpoint and the global K/V up to it (kv_park_io's layout)
     struct CudaParked final : ParkedState {
         PromptCkpt ck;
@@ -3034,6 +3061,7 @@ private:
     std::vector<int> snap_M_;
     std::vector<PromptCkpt> prompt_ckpts_;
     std::vector<PromptCkpt> shared_ckpts_;
+    std::vector<std::array<PromptCkpt, kMaxMilestoneCkpts>> milestone_ckpts_;
     bool tree_snap_ready_ = false;
     int tree_snap_p0_ = 0;
     int tree_snap_M_ = 0;

@@ -120,6 +120,18 @@ public:
         return false;
     }
 
+    // Rolling intermediate milestone checkpoints (4K, 8K, odd-16K, even-16K) so mid-prompt tool pruning or compaction
+    // resumes from the nearest intact boundary instead of recomputing 40K-60K tokens from 0.
+    static constexpr int kMaxMilestoneCkpts = 4;
+    virtual bool save_milestone_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+    virtual bool restore_milestone_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+
     // #7620 (opt-in, --slot-cache-mib): park a slot's conversation in host RAM before another request overwrites it, and put it back later.
     // park_slot(slot, seq_len) takes the slot's valid prompt-end checkpoint at `seq_len` (the one save_prompt_checkpoint made: ShortConv, SWA rings,
     // drafter state) and COPIES the global K/V of positions [0, seq_len) out; the slot's own checkpoint is gone afterwards. It returns null when the
